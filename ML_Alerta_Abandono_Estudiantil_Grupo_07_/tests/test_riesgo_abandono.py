@@ -1,12 +1,15 @@
 import pandas as pd
 
 from src.riesgo_abandono import (
+    CRITERIOS_CHECKLIST,
     CRITERIOS_PESO_2,
     CRITERIOS_PESO_3,
     PESOS_DIAGNOSTICO,
     diagnosticar_estudiantes,
     puntaje_checklist,
     validar_dataset_estudiantes,
+    FEATURES_SUPERVISADAS,
+    normalizar_checklist_para_modelo,
 )
 
 
@@ -96,3 +99,66 @@ def test_campo_academico_vacio_no_inventa_riesgo():
     assert resultado.loc[0, "nivel_riesgo"] == "INFORMACION_INSUFICIENTE"
     assert pd.isna(resultado.loc[0, "score_riesgo_final"])
     assert resultado.loc[0, "requiere_completar_informacion"] is True or bool(resultado.loc[0, "requiere_completar_informacion"])
+
+
+def test_checklist_si_no_se_normaliza_a_1_0():
+    df = pd.DataFrame([{
+        "porcentaje_asistencia": 68,
+        "promedio_notas": 4.8,
+        **{c: "NO" for c in CRITERIOS_CHECKLIST},
+    }])
+    df.loc[0, "bullying"] = "SI"
+    normalizado = normalizar_checklist_para_modelo(
+        df,
+        features=CRITERIOS_CHECKLIST,
+        requerir_completos=True,
+    )
+    assert int(normalizado.loc[0, "bullying"]) == 1
+    assert int(normalizado.loc[0, "distancia_vivienda_centro_educativo"]) == 0
+    assert int(normalizado.loc[0, "limitaciones_conectividad_recursos_tecnologicos"]) == 0
+
+
+def test_modelo_supervisado_usa_checklist_y_su_probabilidad_es_riesgo_final():
+    class ModeloFalso:
+        _features_entrenamiento = FEATURES_SUPERVISADAS
+        _modelo_calibrado = True
+
+        def predict_proba(self, X):
+            assert list(X.columns) == FEATURES_SUPERVISADAS
+            assert int(X.iloc[0]["bullying"]) == 1
+            assert int(X.iloc[0]["distancia_vivienda_centro_educativo"]) == 0
+            assert int(X.iloc[0]["limitaciones_conectividad_recursos_tecnologicos"]) == 0
+            return pd.DataFrame([[0.08, 0.92]], columns=[0, 1]).to_numpy()
+
+    fila = {
+        "porcentaje_asistencia": 68,
+        "promedio_notas": 4.8,
+        **{c: "NO" for c in CRITERIOS_CHECKLIST},
+    }
+    fila["bullying"] = "SI"
+    resultado = diagnosticar_estudiantes(pd.DataFrame([fila]), modelo=ModeloFalso())
+
+    assert resultado.loc[0, "modelo_supervisado_aplicado"] is True or bool(resultado.loc[0, "modelo_supervisado_aplicado"])
+    assert resultado.loc[0, "probabilidad_abandono_supervisada"] == 0.92
+    assert resultado.loc[0, "score_riesgo_final"] == 0.92
+    assert resultado.loc[0, "nivel_riesgo"] == "ALTO"
+
+
+def test_modelo_supervisado_no_imputa_checklist_vacio():
+    class ModeloFalso:
+        _features_entrenamiento = FEATURES_SUPERVISADAS
+
+        def predict_proba(self, X):
+            raise AssertionError("No debe predecir con checklist incompleto")
+
+    fila = {
+        "porcentaje_asistencia": 68,
+        "promedio_notas": 4.8,
+        **{c: "NO" for c in CRITERIOS_CHECKLIST},
+    }
+    fila["bullying"] = ""
+
+    resultado = diagnosticar_estudiantes(pd.DataFrame([fila]), modelo=ModeloFalso())
+    assert bool(resultado.loc[0, "modelo_supervisado_aplicado"]) is False
+    assert pd.isna(resultado.loc[0, "probabilidad_abandono_supervisada"])
+    assert resultado.loc[0, "estado_informacion"] == "INFORMACION_INSUFICIENTE"

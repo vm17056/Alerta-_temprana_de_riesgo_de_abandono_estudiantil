@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 from src.batch_analysis import exportar_diagnostico_excel, leer_archivo_tabular
@@ -38,8 +39,12 @@ def main() -> None:
     df = leer_archivo_tabular(args.archivo, args.hoja)
 
     modelo = None
+    metadata = {}
     if args.modelo.exists():
         modelo = cargar_modelo(args.modelo)
+        metadata_path = args.modelo.parent / "metadata_modelo_abandono.json"
+        if metadata_path.exists():
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
 
     resultado = diagnosticar_estudiantes(df, modelo=modelo)
     exportar_diagnostico_excel(resultado, args.salida, root=Path(__file__).resolve().parent)
@@ -48,6 +53,15 @@ def main() -> None:
     print(f"Archivo de entrada: {args.archivo}")
     print(f"Archivo de salida: {args.salida}")
     print()
+    if metadata.get("variables_mas_influyentes"):
+        print("Variables con mayor importancia predictiva según el histórico:")
+        for item in metadata["variables_mas_influyentes"][:5]:
+            print(
+                f"- {item.get('descripcion', item.get('variable'))}: "
+                f"{float(item.get('importancia_relativa', 0)) * 100:.1f}%"
+            )
+        print()
+
     print(
         resultado[
             [
@@ -57,9 +71,11 @@ def main() -> None:
                     "grado",
                     "porcentaje_asistencia",
                     "promedio_notas",
+                    "probabilidad_abandono_supervisada",
                     "score_riesgo_final",
                     "nivel_riesgo",
                     "prioridad_seguimiento",
+                    "metodo_diagnostico",
                 ]
                 if c in resultado.columns
             ]

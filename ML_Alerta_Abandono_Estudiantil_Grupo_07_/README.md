@@ -61,16 +61,21 @@ El proyecto distingue explícitamente dos situaciones:
 
 Se utiliza un diagnóstico heurístico basado en asistencia y notas. No debe presentarse como una probabilidad estadística de abandono.
 
-### Con histórico real de abandono
+### Con histórico etiquetado de abandono
 
-Se puede entrenar un modelo supervisado. El modelo oficial utiliza únicamente:
+Se entrena un modelo supervisado con las variables académicas y los 12 criterios del checklist:
 
 ```text
 porcentaje_asistencia
 promedio_notas
++ 12 criterios del checklist
 ```
 
-El checklist se aplica posteriormente como complemento contextual y no como predictor entrenado.
+Esto permite que el modelo aprenda patrones e interacciones existentes en el histórico, por ejemplo baja asistencia + bajo rendimiento + bullying.
+
+El checklist de entrada del salón puede venir como `SI/NO` o `1/0`. Internamente se normaliza a `1/0`. Los vacíos permanecen como información insuficiente y no se convierten en `NO`.
+
+Cuando el registro del salón tiene todas las variables necesarias, la probabilidad calibrada del modelo supervisado se utiliza como riesgo final. Si faltan variables necesarias para el modelo, el sistema conserva el diagnóstico heurístico disponible y marca el registro como información insuficiente.
 
 ## 4. Entrenamiento avanzado
 
@@ -79,7 +84,7 @@ El flujo oficial de entrenamiento incluye:
 - Regresión Logística como baseline.
 - Random Forest.
 - Gradient Boosting.
-- XGBoost cuando está disponible.
+- XGBoost opcional cuando está disponible y se activa explícitamente.
 - GridSearchCV para optimización de Random Forest.
 - StratifiedKFold.
 - Ensemble `VotingClassifier`.
@@ -198,7 +203,7 @@ python -m pytest -q
 python entrenar_modelo.py data/templates/plantilla_historico_entrenamiento.csv
 ```
 
-La plantilla histórica incluida es **sintética y únicamente sirve para demostrar técnicamente el flujo de entrenamiento**. No representa abandono real de estudiantes salvadoreños y no debe utilizarse como evidencia de desempeño del proyecto.
+La plantilla histórica incluida es **sintética y únicamente sirve para demostrar técnicamente el flujo de entrenamiento**. Si se utiliza el histórico sintético de prueba, el modelo puede aprender el patrón deliberadamente construido en ese archivo, por ejemplo baja asistencia + bajas notas + bullying. No representa abandono real de estudiantes salvadoreños y no debe utilizarse como evidencia de desempeño sobre población real.
 
 Para probar el nuevo manejo de información insuficiente se incluye `data/templates/plantilla_salon_informacion_insuficiente.xlsx`, que contiene campos sociales vacíos y algunos registros con asistencia o notas vacías.
 
@@ -227,3 +232,20 @@ Para uso institucional se recomienda autenticación, HTTPS, control de acceso y 
 `INFORMACION_INSUFICIENTE` indica que el sistema no dispone de información suficiente para producir un diagnóstico completo, especialmente cuando falta asistencia o promedio de notas.
 
 La herramienta es un apoyo para priorizar acompañamiento educativo. Las decisiones finales corresponden al personal educativo y a las instituciones competentes.
+
+
+### Activar XGBoost opcional
+
+Para equipos con recursos suficientes se puede habilitar el componente XGBoost:
+
+```powershell
+$env:ML_USE_XGBOOST="1"
+python entrenar_modelo.py data/templates/plantilla_historico_entrenamiento.csv
+```
+
+Por defecto permanece desactivado para evitar tiempos de entrenamiento innecesariamente altos en equipos modestos. El ensemble base continúa utilizando Random Forest optimizado, Gradient Boosting y Regresión Logística.
+
+### Compatibilidad de modelos
+
+La dependencia de scikit-learn está fijada en `1.9.1`. Los modelos supervisados se guardan junto con `sklearn_version` y el cargador verifica la coincidencia antes de deserializar el `.joblib`. Si la versión no coincide, se requiere reentrenamiento y no se intenta cargar el modelo incompatible.
+

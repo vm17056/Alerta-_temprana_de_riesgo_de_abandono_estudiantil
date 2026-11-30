@@ -56,14 +56,13 @@ distancia_vivienda_centro_educativo
 limitaciones_conectividad_recursos_tecnologicos
 ```
 
-### Regla de datos vacíos
+### Regla de datos y normalización
 
-- vacío = `INFORMACION_INSUFICIENTE`;
-- `NO` = respuesta válida;
-- `SI` = factor detectado;
-- `NO INFORMADO` = información insuficiente.
+- `SI` / `SÍ` / `1` / `TRUE` = factor presente;
+- `NO` / `0` / `FALSE` = factor no presente;
+- vacío / `N/A` / `NULL` / `NO INFORMADO` = `INFORMACION_INSUFICIENTE`.
 
-El sistema no convierte un vacío en `NO`.
+El sistema normaliza internamente las respuestas del checklist a `1/0` para el modelo supervisado y no convierte un vacío en `NO`.
 
 ## 6. Ponderación
 
@@ -97,13 +96,20 @@ El sistema vuelve a calcular el diagnóstico.
 
 ## 9. Entrenamiento supervisado
 
-Solo debe utilizarse con un histórico real que tenga una etiqueta posterior de abandono.
+El histórico debe contener:
+
+- `porcentaje_asistencia`;
+- `promedio_notas`;
+- los 12 criterios del checklist;
+- `abandono` como etiqueta histórica 1/0.
+
+Los criterios del checklist pueden venir como `SI/NO` o `1/0`; el sistema los normaliza a `1/0`.
 
 ```powershell
 python entrenar_modelo.py historico.xlsx
 ```
 
-El flujo realiza optimización, validación cruzada, ensemble, calibración y prueba final.
+El flujo realiza optimización de hiperparámetros, validación cruzada, ensemble, calibración, prueba final y cálculo de importancia predictiva de las variables.
 
 La plantilla incluida:
 
@@ -111,7 +117,16 @@ La plantilla incluida:
 data/templates/plantilla_historico_entrenamiento.csv
 ```
 
-es sintética y únicamente sirve para comprobar el funcionamiento técnico.
+es sintética y sirve para comprobar técnicamente el flujo.
+
+Para una prueba específica del patrón de baja asistencia + bajas notas + bullying se incluyen:
+
+```text
+data/templates/historico_demo_asistencia_notas_bullying.xlsx
+data/templates/salon_demo_supervisado_si_no.xlsx
+```
+
+Después de entrenar, el modelo guardado aprende las relaciones presentes en el histórico. Para el demo sintético, los casos con baja asistencia, bajas notas y `bullying = SI` deben recibir una probabilidad supervisada mayor que los casos académicamente favorables.
 
 ## 10. Fairness
 
@@ -134,3 +149,23 @@ python -m pytest -q
 Para instrucciones de despliegue con Docker consulte `WEB_DEPLOYMENT.md`.
 
 En producción deben existir controles de autenticación, autorización, HTTPS, respaldo y protección de datos.
+
+## Compatibilidad del modelo supervisado
+
+El proyecto fija `scikit-learn==1.9.1` para mantener alineadas la versión de entrenamiento y la versión utilizada para cargar los modelos `.joblib`. El sistema verifica `sklearn_version` en `models/metadata_modelo_abandono.json` antes de ejecutar `joblib.load`. Si la versión no coincide, el modelo no se carga y se solicita reentrenarlo; esto evita `InconsistentVersionWarning` y evita ejecutar modelos serializados con otra versión.
+
+Si el proyecto trae un modelo anterior incompatible, vuelva a entrenarlo con el histórico actual:
+
+```powershell
+.venv\Scripts\activate
+python entrenar_modelo.py "ruta\al\historico.xlsx"
+```
+
+Después ejecute la aplicación:
+
+```powershell
+streamlit run app\streamlit_app.py
+```
+
+El entrenamiento sobrescribe `models/modelo_abandono_estudiantil.joblib` y `models/metadata_modelo_abandono.json` con la versión de scikit-learn instalada en ese entorno.
+

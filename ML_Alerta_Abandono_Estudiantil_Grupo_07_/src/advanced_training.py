@@ -1,20 +1,29 @@
 """Flujo oficial de entrenamiento supervisado del proyecto.
 
-El modelo utiliza únicamente asistencia y promedio de notas como predictores.
-El checklist social se aplica posteriormente como complemento del diagnóstico y
-no se utiliza como predictor entrenado, de acuerdo con el planteamiento de la tesina.
+El modelo supervisado aprende directamente de las variables académicas y de los
+12 criterios del checklist. Esto permite que el histórico enseñe interacciones
+como: baja asistencia + bajo rendimiento + bullying -> mayor probabilidad de
+abandono, siempre que ese patrón exista en el histórico.
+
+Las respuestas del checklist pueden venir como SI/NO o 1/0. Antes de entrenar
+se normalizan a 1/0. Los vacíos no se imputan silenciosamente: el histórico de
+entrenamiento debe contener una respuesta para todas las variables utilizadas
+por el modelo.
 """
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.calibration import CalibratedClassifierCV, calibration_curve
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier, VotingClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -33,10 +42,14 @@ from sklearn.preprocessing import StandardScaler
 
 from src.riesgo_abandono import (
     FEATURES_ACADEMICAS,
+    FEATURES_SUPERVISADAS,
+    CRITERIOS_CHECKLIST,
     COLUMNA_FECHA_CORTE,
     COLUMNA_OBJETIVO,
+    DESCRIPCIONES_CRITERIOS,
     _normalizar_objetivo,
     normalizar_columnas_entrada,
+    normalizar_checklist_para_modelo,
     validar_dataset_estudiantes,
 )
 
@@ -46,6 +59,11 @@ try:
 except Exception:
     XGB_AVAILABLE = False
 
+# XGBoost queda disponible como opción avanzada, pero desactivado por defecto
+# para evitar entrenamientos excesivamente pesados en equipos modestos.
+USE_XGBOOST = XGB_AVAILABLE and os.getenv("ML_USE_XGBOOST", "0") == "1"
+
+SUPERVISED_FEATURES = FEATURES_SUPERVISADAS
 ACADEMIC_FEATURES = FEATURES_ACADEMICAS
 TARGET = COLUMNA_OBJETIVO
 
@@ -92,6 +110,44 @@ def _modelo_calibrado(modelo):
         return CalibratedClassifierCV(base_estimator=modelo, method="sigmoid", cv=3)
 
 
+def _importancia_variables(modelo, X_test: pd.DataFrame, y_test: pd.Series, random_state: int) -> pd.DataFrame:
+    """Importancia global del modelo final mediante permutation importance.
+
+    Se calcula sobre el conjunto de prueba y con F1 como métrica porque el
+    proyecto prioriza detectar estudiantes que requieren seguimiento.
+    """
+    resultado = permutation_importance(
+        modelo,
+        X_test,
+        y_test,
+        n_repeats=10,
+        random_state=random_state,
+        scoring="f1",
+        n_jobs=1,
+    )
+    importancia = pd.DataFrame(
+        {
+            "variable": SUPERVISED_FEATURES,
+            "importancia_media": resultado.importances_mean,
+            "importancia_std": resultado.importances_std,
+            "descripcion": [
+                DESCRIPCIONES_CRITERIOS.get(c, c.replace("_", " ").title())
+                for c in SUPERVISED_FEATURES
+            ],
+        }
+    ).sort_values("importancia_media", ascending=False).reset_index(drop=True)
+
+    # Para el mensaje de la aplicación se priorizan importancias positivas.
+    positivas = importancia["importancia_media"].clip(lower=0)
+    total_positivas = float(positivas.sum())
+    if total_positivas > 0:
+        importancia["importancia_relativa"] = positivas / total_positivas
+    else:
+        importancia["importancia_relativa"] = 0.0
+
+    return importancia
+
+
 def train_models(
     df: pd.DataFrame,
     target: str = TARGET,
@@ -100,14 +156,32 @@ def train_models(
     output_dir: str | Path = "reports/training",
     model_dir: str | Path = "models",
 ):
-    """Entrena, optimiza, valida y guarda el ensemble oficial del proyecto."""
-    df = normalizar_columnas_entrada(df)
-    missing = [c for c in [*ACADEMIC_FEATURES, target] if c not in df.columns]
-    if missing:
-        raise ValueError(f"Faltan columnas obligatorias: {', '.join(missing)}")
+    """Entrena, optimiza, valida y guarda el modelo supervisado final.
 
-    limpio = validar_dataset_estudiantes(df, requiere_objetivo=True, permitir_academicos_faltantes=False)
-    X = limpio[ACADEMIC_FEATURES].copy()
+    A diferencia de la versión anterior, el checklist participa en el
+    entrenamiento. Esto es necesario para que el modelo pueda aprender patrones
+    históricos donde una variable contextual, como bullying, modifica el riesgo
+    junto con asistencia y notas.
+    """
+    df = normalizar_columnas_entrada(df)
+    missing = [c for c in [*SUPERVISED_FEATURES, target] if c not in df.columns]
+    if missing:
+        raise ValueError(
+            "Faltan columnas obligatorias para el entrenamiento supervisado: "
+            + ", ".join(missing)
+        )
+
+    limpio = validar_dataset_estudiantes(
+        df,
+        requiere_objetivo=True,
+        permitir_academicos_faltantes=False,
+    )
+    limpio = normalizar_checklist_para_modelo(
+        limpio,
+        features=CRITERIOS_CHECKLIST,
+        requerir_completos=True,
+    )
+    X = limpio[SUPERVISED_FEATURES].copy().astype(float)
     y = limpio[target].copy()
 
     if len(limpio) < 30:
@@ -129,7 +203,7 @@ def train_models(
         ("scale", StandardScaler()),
         ("model", LogisticRegression(max_iter=3000, class_weight="balanced", random_state=random_state)),
     ])
-    rf_base = RandomForestClassifier(class_weight="balanced", random_state=random_state, n_jobs=-1)
+    rf_base = RandomForestClassifier(class_weight="balanced", random_state=random_state, n_jobs=1)
     gb = GradientBoostingClassifier(random_state=random_state)
 
     models = {
@@ -137,7 +211,7 @@ def train_models(
         "random_forest": rf_base,
         "gradient_boosting": gb,
     }
-    if XGB_AVAILABLE:
+    if USE_XGBOOST:
         models["xgboost"] = XGBClassifier(
             eval_metric="logloss",
             random_state=random_state,
@@ -146,7 +220,7 @@ def train_models(
             learning_rate=0.05,
             subsample=0.9,
             colsample_bytree=0.9,
-            n_jobs=-1,
+            n_jobs=1,
         )
 
     scoring = {
@@ -171,14 +245,14 @@ def train_models(
     grid = GridSearchCV(
         estimator=rf_base,
         param_grid={
-            "n_estimators": [150, 300],
-            "max_depth": [3, 5, None],
+            "n_estimators": [100, 200],
+            "max_depth": [3, 5],
             "min_samples_leaf": [1, 3],
             "max_features": ["sqrt"],
         },
         cv=cv,
         scoring="f1",
-        n_jobs=-1,
+        n_jobs=1,
         refit=True,
     )
     grid.fit(X_train, y_train)
@@ -197,16 +271,16 @@ def train_models(
         ("gb", gb),
         ("logistic", logistic),
     ]
-    if XGB_AVAILABLE:
+    if USE_XGBOOST:
         ensemble_estimators.append(("xgb", models["xgboost"]))
 
-    ensemble = VotingClassifier(estimators=ensemble_estimators, voting="soft", n_jobs=-1)
+    ensemble = VotingClassifier(estimators=ensemble_estimators, voting="soft", n_jobs=1)
     ensemble.fit(X_train, y_train)
 
-    # Se calibra la probabilidad del ensemble usando únicamente el conjunto de entrenamiento.
     calibrated = _modelo_calibrado(ensemble)
     calibrated.fit(X_train, y_train)
     calibrated._modelo_calibrado = True
+    calibrated._features_entrenamiento = list(SUPERVISED_FEATURES)
 
     pred = calibrated.predict(X_test)
     prob = calibrated.predict_proba(X_test)[:, 1]
@@ -223,8 +297,36 @@ def train_models(
         "confusion_matrix": confusion_matrix(y_test, pred).tolist(),
     })
 
-    prob_true, prob_pred = calibration_curve(y_test, prob, n_bins=min(5, max(2, len(y_test) // 10)), strategy="quantile")
-    calibration_df = pd.DataFrame({"probabilidad_predicha": prob_pred, "frecuencia_observada": prob_true})
+    importancia_df = _importancia_variables(
+        calibrated,
+        X_test,
+        y_test,
+        random_state=random_state,
+    )
+    top_variables = importancia_df.head(5).copy()
+    top_variables = top_variables[top_variables["importancia_media"] > 0]
+    final_metrics["variables_mas_influyentes"] = [
+        {
+            "variable": str(row.variable),
+            "descripcion": str(row.descripcion),
+            "importancia_media": float(row.importancia_media),
+            "importancia_relativa": float(row.importancia_relativa),
+        }
+        for row in top_variables.itertuples(index=False)
+    ]
+
+    prob_true, prob_pred = calibration_curve(
+        y_test,
+        prob,
+        n_bins=min(5, max(2, len(y_test) // 10)),
+        strategy="quantile",
+    )
+    calibration_df = pd.DataFrame(
+        {
+            "probabilidad_predicha": prob_pred,
+            "frecuencia_observada": prob_true,
+        }
+    )
 
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -232,27 +334,80 @@ def train_models(
     model_path.mkdir(parents=True, exist_ok=True)
 
     cv_df = pd.DataFrame(cv_rows).sort_values("cv_f1_media", ascending=False).reset_index(drop=True)
-    test_df = pd.DataFrame([{"modelo_final": "VotingClassifier_calibrado", **{k: v for k, v in final_metrics.items() if isinstance(v, (int, float))}}])
-    pd.DataFrame([grid.best_params_]).to_json(output / "mejores_hiperparametros.json", orient="records", indent=2)
+    test_df = pd.DataFrame([{
+        "modelo_final": "VotingClassifier_calibrado",
+        **{k: v for k, v in final_metrics.items() if isinstance(v, (int, float))}
+    }])
+    pd.DataFrame([grid.best_params_]).to_json(
+        output / "mejores_hiperparametros.json",
+        orient="records",
+        indent=2,
+    )
     cv_df.to_csv(output / "metricas_validacion_cruzada.csv", index=False, encoding="utf-8-sig")
     test_df.to_csv(output / "metricas_prueba_final.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(confusion_matrix(y_test, pred), index=["real_0", "real_1"], columns=["pred_0", "pred_1"]).to_csv(output / "matriz_confusion.csv")
+    importancia_df.to_csv(
+        output / "importancia_variables_supervisada.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
+    pd.DataFrame(
+        [
+            {
+                "variable": row.variable,
+                "descripcion": row.descripcion,
+                "importancia_media": row.importancia_media,
+                "importancia_std": row.importancia_std,
+                "importancia_relativa": row.importancia_relativa,
+            }
+            for row in importancia_df.itertuples(index=False)
+        ]
+    ).to_json(
+        output / "importancia_variables_supervisada.json",
+        orient="records",
+        indent=2,
+    )
+    pd.DataFrame(
+        confusion_matrix(y_test, pred),
+        index=["real_0", "real_1"],
+        columns=["pred_0", "pred_1"],
+    ).to_csv(output / "matriz_confusion.csv")
     calibration_df.to_csv(output / "calibracion.csv", index=False)
 
     metadata = {
         "modelo_final": "VotingClassifier_calibrado",
-        "features": ACADEMIC_FEATURES,
+        "sklearn_version": sklearn.__version__,
+        "features": SUPERVISED_FEATURES,
+        "features_academicas": ACADEMIC_FEATURES,
+        "features_checklist": CRITERIOS_CHECKLIST,
         "objetivo": TARGET,
         "split_method": split_method,
         "cv_folds": n_splits,
         "xgboost_disponible": XGB_AVAILABLE,
-        "nota_metodologica": "El checklist no participa en el entrenamiento. Se aplica después como complemento contextual.",
+        "xgboost_activado": USE_XGBOOST,
+        "checklist_entrenado": True,
+        "normalizacion_checklist": "SI/NO -> 1/0; vacío -> información insuficiente",
+        "nota_metodologica": (
+            "El histórico supervisado utiliza asistencia, promedio de notas y los 12 "
+            "criterios del checklist. El modelo puede aprender interacciones históricas "
+            "como baja asistencia + bajo rendimiento + bullying. Los datos vacíos del "
+            "salón no se convierten en NO; cuando falta una variable necesaria para el "
+            "modelo, se utiliza el diagnóstico heurístico y se marca información insuficiente."
+        ),
         "mejores_hiperparametros_random_forest": grid.best_params_,
-        "metricas_prueba_final": {k: v for k, v in final_metrics.items() if k not in {"classification_report"}},
+        "variables_mas_influyentes": final_metrics["variables_mas_influyentes"],
+        "metricas_prueba_final": {
+            k: v
+            for k, v in final_metrics.items()
+            if k not in {"classification_report", "variables_mas_influyentes"}
+        },
     }
-    (output / "resumen_entrenamiento.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    metadata_json = json.dumps(metadata, ensure_ascii=False, indent=2, default=str)
+    (output / "resumen_entrenamiento.json").write_text(metadata_json, encoding="utf-8")
 
     joblib.dump(calibrated, model_path / "modelo_abandono_estudiantil.joblib")
-    (model_path / "metadata_modelo_abandono.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    (model_path / "metadata_modelo_abandono.json").write_text(
+        metadata_json,
+        encoding="utf-8",
+    )
 
     return cv_df, final_metrics

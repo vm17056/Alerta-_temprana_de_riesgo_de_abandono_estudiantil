@@ -8,12 +8,29 @@ Apoyar la identificación temprana de estudiantes de sexto grado a bachillerato 
 
 Un estudiante dentro del salón cargado.
 
-## Variables académicas
+## Variables utilizadas por el modelo supervisado
+
+### Variables académicas
 
 - Porcentaje de asistencia.
 - Promedio de notas.
 
-El modelo supervisado utiliza únicamente estas variables como predictores.
+### Variables del checklist
+
+- Trabajo infantil.
+- Migración.
+- Embarazo adolescente.
+- Estado de pobreza.
+- Dificultades de aprendizaje.
+- Antecedentes de abandono escolar.
+- Violencia intrafamiliar.
+- Bullying.
+- Repitencia escolar.
+- Falta de transporte accesible.
+- Distancia entre la vivienda y el centro educativo.
+- Limitaciones de conectividad y acceso a recursos tecnológicos.
+
+El modelo supervisado utiliza las 14 variables anteriores como predictores. Esto permite aprender interacciones presentes en el histórico, por ejemplo baja asistencia + bajas notas + bullying.
 
 ## Objetivo supervisado
 
@@ -21,9 +38,15 @@ El modelo supervisado utiliza únicamente estas variables como predictores.
 
 Sin esta etiqueta no existe un resultado supervisado observado. En ese escenario el sistema utiliza reglas heurísticas y no debe presentar el resultado como una probabilidad aprendida por Machine Learning.
 
-## Checklist contextual
+## Normalización del checklist
 
-Los doce criterios se mantienen separados del entrenamiento por la ausencia de históricos sociales confiables. Se aplican como complemento del diagnóstico.
+En el archivo de evaluación del salón, los criterios pueden recibirse como `SI/NO` o `1/0`. El sistema normaliza internamente:
+
+- `SI`, `SÍ`, `1`, `TRUE` -> 1.
+- `NO`, `0`, `FALSE` -> 0.
+- vacío, `N/A`, `NA`, `NULL` o `NO INFORMADO` -> información insuficiente.
+
+Los valores vacíos no se convierten en `NO`.
 
 ## Ponderación
 
@@ -75,7 +98,7 @@ Cuando existe histórico etiquetado, el flujo oficial incorpora:
 
 ## Fairness
 
-Las variables sensibles no se utilizan como predictores. Cuando existe información autorizada, Fairlearn permite auditar Recall, False Positive Rate y Selection Rate por grupo.
+Algunos criterios del checklist son variables sociales sensibles o de contexto. En esta versión forman parte del entrenamiento supervisado porque el histórico de prueba las utiliza como predictores. Por ello, el análisis de fairness es especialmente importante: cuando exista información autorizada, Fairlearn permite auditar Recall, False Positive Rate y Selection Rate por grupo y revisar posibles brechas.
 
 ## Medidas preventivas y de mitigación
 

@@ -28,7 +28,12 @@ from src.medidas_preventivas import (
     leer_documento,
     medidas_para_factores,
 )
-from src.riesgo_abandono import cargar_modelo, diagnosticar_estudiantes
+from src.riesgo_abandono import (
+    FEATURES_SUPERVISADAS,
+    cargar_modelo,
+    diagnosticar_estudiantes,
+    normalizar_respuesta_checklist,
+)
 
 
 st.set_page_config(
@@ -56,10 +61,51 @@ metadata_modelo = {}
 
 if modelo_path.exists():
     try:
-        modelo = cargar_modelo(modelo_path)
+        modelo_candidato = cargar_modelo(modelo_path)
         if metadata_path.exists():
             metadata_modelo = json.loads(metadata_path.read_text(encoding="utf-8"))
-        st.success("Modelo supervisado disponible. El modelo utiliza únicamente asistencia y promedio de notas.")
+
+        features_modelo = metadata_modelo.get("features", getattr(modelo_candidato, "_features_entrenamiento", []))
+        if features_modelo and set(features_modelo) != set(FEATURES_SUPERVISADAS):
+            st.warning(
+                "Existe un modelo supervisado anterior que no utiliza el checklist completo. "
+                "Vuelve a entrenar el modelo con el histórico actualizado para que pueda aprender "
+                "patrones como baja asistencia + bajas notas + bullying."
+            )
+            modelo = None
+        else:
+            modelo = modelo_candidato
+            st.success(
+                "Modelo supervisado disponible. El entrenamiento utiliza asistencia, promedio de notas "
+                "y los 12 criterios del checklist."
+            )
+
+            variables_influyentes = metadata_modelo.get("variables_mas_influyentes", [])
+            if variables_influyentes:
+                principales = [
+                    f"**{item.get('descripcion', item.get('variable'))}** "
+                    f"({float(item.get('importancia_relativa', 0)) * 100:.1f}%)"
+                    for item in variables_influyentes[:5]
+                ]
+                st.info(
+                    "Según el histórico supervisado, las variables con mayor importancia predictiva "
+                    "para el abandono fueron: " + ", ".join(principales) + ". "
+                    "Esto describe importancia predictiva del modelo, no causalidad."
+                )
+    except RuntimeError as exc:
+        mensaje = str(exc)
+        if "scikit-learn" in mensaje or "sklearn_version" in mensaje or "modelo supervisado" in mensaje:
+            st.warning(
+                "El modelo supervisado guardado no es compatible con la versión actual de "
+                "scikit-learn. No se cargará el modelo para evitar InconsistentVersionWarning. "
+                "Entrene nuevamente el modelo desde la sección 'Histórico de entrenamiento'. "
+                f"Detalle: {mensaje}"
+            )
+        else:
+            st.warning(
+                "No se pudo cargar el modelo supervisado. Se utilizará el diagnóstico heurístico. "
+                f"Detalle: {mensaje}"
+            )
     except Exception as exc:
         st.warning(f"No se pudo cargar el modelo supervisado. Se utilizará el diagnóstico heurístico. Detalle: {exc}")
 else:
@@ -91,7 +137,7 @@ archivo_subido = st.file_uploader(
     type=["xlsx", "xls", "csv"],
     help=(
         "Debe contener porcentaje_asistencia y promedio_notas. También puede contener los 12 factores del checklist. "
-        "Los campos vacíos se tratarán como información insuficiente."
+        "Las respuestas del checklist pueden ser SI/NO o 1/0; los campos vacíos se tratarán como información insuficiente."
     ),
     key="archivo_salon",
 )
@@ -132,9 +178,9 @@ if origen_salon is not None:
 # -------------------------------------------------------------------------
 st.header("2. Histórico de entrenamiento (opcional)")
 st.caption(
-    "Solo utilice esta sección cuando exista un histórico real con la columna 'abandono'. "
-    "El entrenamiento optimiza hiperparámetros, compara modelos, construye un ensemble, "
-    "realiza validación cruzada y reserva una prueba final."
+    "Utilice esta sección cuando exista un histórico etiquetado con la columna 'abandono'. "
+    "El entrenamiento utiliza asistencia, notas y los 12 criterios del checklist, optimiza "
+    "hiperparámetros, compara modelos, construye un ensemble, realiza validación cruzada y reserva una prueba final."
 )
 
 historico = st.file_uploader(
@@ -154,7 +200,24 @@ if historico is not None and st.button("Entrenar modelo supervisado", type="seco
                 modelo = cargar_modelo(modelo_path)
                 metadata_modelo = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
 
-            st.success("Modelo supervisado entrenado, calibrado y guardado correctamente.")
+            st.success(
+                "Modelo supervisado entrenado, calibrado y guardado correctamente. "
+                "Ahora el modelo utiliza asistencia, notas y los 12 criterios del checklist."
+            )
+
+            variables_influyentes = metadata_modelo.get("variables_mas_influyentes", [])
+            if variables_influyentes:
+                principales = [
+                    f"**{item.get('descripcion', item.get('variable'))}** "
+                    f"({float(item.get('importancia_relativa', 0)) * 100:.1f}%)"
+                    for item in variables_influyentes[:5]
+                ]
+                st.info(
+                    "Según el histórico supervisado, las variables con mayor importancia predictiva "
+                    "para el abandono fueron: " + ", ".join(principales) + ". "
+                    "La importancia es predictiva, no una afirmación causal."
+                )
+
             st.subheader("Validación cruzada")
             st.dataframe(metricas_cv, width="stretch", hide_index=True)
             st.subheader("Prueba final")
@@ -228,10 +291,13 @@ if "resultado_salon" in st.session_state:
     columnas_mostrar = [
         c for c in [
             "id_estudiante", "grado", "fecha_corte", "porcentaje_asistencia", "promedio_notas",
-            "riesgo_asistencia", "riesgo_notas", "riesgo_academico", "riesgo_checklist",
-            "cobertura_diagnostico", "porcentaje_riesgo_final", "estado_informacion",
+            "riesgo_asistencia", "riesgo_notas", "riesgo_academico",
+            "probabilidad_abandono_supervisada", "prediccion_abandono_supervisada",
+            "riesgo_checklist", "cobertura_diagnostico", "porcentaje_riesgo_final",
+            "estado_informacion",
             "campos_sin_informacion", "nivel_riesgo", "prioridad_seguimiento",
             "factores_academicos_detectados", "factores_checklist_detectados",
+            "metodo_diagnostico", "modelo_supervisado_aplicado",
             "requiere_revision", "requiere_completar_informacion",
         ] if c in resultado_salon.columns
     ]
@@ -339,7 +405,9 @@ if "resultado_salon" in st.session_state:
         if criterio not in checklist_editor.columns:
             checklist_editor[criterio] = pd.NA
         checklist_editor[criterio] = checklist_editor[criterio].map(
-            lambda x: "NO INFORMADO" if pd.isna(x) else ("SI" if bool(x) else "NO")
+            lambda x: "NO INFORMADO"
+            if pd.isna(x)
+            else ("SI" if normalizar_respuesta_checklist(x) == "SI" else "NO")
         )
 
     columnas_editor = [

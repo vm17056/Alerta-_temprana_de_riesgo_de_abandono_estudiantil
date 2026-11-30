@@ -75,6 +75,9 @@ CRITERIOS_PESO_3 = [
 ]
 CRITERIOS_CHECKLIST = CRITERIOS_PESO_2 + CRITERIOS_PESO_3
 CRITERIOS_DIAGNOSTICO = CRITERIOS_PESO_1 + CRITERIOS_CHECKLIST
+# Variables utilizadas por el entrenamiento supervisado. El modelo aprende de
+# asistencia, notas y los 12 criterios del checklist.
+FEATURES_SUPERVISADAS = FEATURES_ACADEMICAS + CRITERIOS_CHECKLIST
 
 PESOS_DIAGNOSTICO = {
     "porcentaje_asistencia": 0.10,
@@ -149,12 +152,15 @@ def normalizar_columnas_entrada(df: pd.DataFrame) -> pd.DataFrame:
             def limpiar(valor):
                 if pd.isna(valor):
                     return pd.NA
-                if isinstance(valor, str):
-                    texto = valor.strip()
-                    if texto == "" or texto.lower() in {"no informado", "no informado/a", "n/a", "na", "null", "none"}:
-                        return pd.NA
-                    return texto
-                return valor
+                if isinstance(valor, str) and not valor.strip():
+                    return pd.NA
+                if isinstance(valor, str) and valor.strip().lower() in {
+                    "no informado", "no informado/a", "n/a", "na", "null", "none"
+                }:
+                    return pd.NA
+                # La interfaz y los archivos de evaluación quedan normalizados
+                # a SI/NO; el entrenamiento convierte posteriormente a 1/0.
+                return normalizar_respuesta_checklist(valor)
             salida[criterio] = salida[criterio].map(limpiar)
 
     if COLUMNA_FECHA_CORTE in salida.columns:
@@ -178,6 +184,49 @@ def _normalizar_booleano(valor) -> int:
     if texto in falsos:
         return 0
     raise ValueError(f"Valor de checklist no reconocido: {valor!r}")
+
+
+def normalizar_respuesta_checklist(valor):
+    """Normaliza respuestas del checklist a SI/NO/NA para entrada de usuario.
+
+    Se aceptan SI/NO, Sí/No, 1/0, True/False y equivalentes. Los vacíos
+    permanecen como NA para que nunca se interpreten como una respuesta negativa.
+    """
+    if pd.isna(valor):
+        return pd.NA
+    if isinstance(valor, str) and not valor.strip():
+        return pd.NA
+    return "SI" if _normalizar_booleano(valor) == 1 else "NO"
+
+
+def normalizar_checklist_para_modelo(
+    df: pd.DataFrame,
+    features: list[str] | None = None,
+    requerir_completos: bool = False,
+) -> pd.DataFrame:
+    """Convierte el checklist a 1/0 para el modelo, conservando NA como faltante."""
+    features = features or CRITERIOS_CHECKLIST
+    salida = df.copy()
+    faltantes = [c for c in features if c not in salida.columns]
+    if faltantes:
+        raise ValueError("Faltan columnas del checklist para el modelo: " + ", ".join(faltantes))
+
+    for criterio in features:
+        normalizados = []
+        for valor in salida[criterio]:
+            if pd.isna(valor) or (isinstance(valor, str) and not valor.strip()):
+                normalizados.append(pd.NA)
+            else:
+                normalizados.append(_normalizar_booleano(valor))
+        salida[criterio] = pd.Series(normalizados, index=salida.index, dtype="Int64")
+
+    if requerir_completos:
+        faltantes_filas = salida[features].isna().any(axis=1)
+        if faltantes_filas.any():
+            filas = salida.index[faltantes_filas].tolist()[:10]
+            raise ValueError(f"Hay respuestas del checklist vacías/no válidas para el modelo. Filas: {filas}")
+
+    return salida
 
 
 def _normalizar_objetivo(serie: pd.Series) -> pd.Series:
@@ -346,7 +395,57 @@ def guardar_modelo(modelo: Pipeline, metadata: dict, directorio: str | Path, con
 
 
 def cargar_modelo(ruta: str | Path) -> Pipeline:
-    return joblib.load(ruta)
+    """Carga un modelo solo si fue serializado con la misma versión de scikit-learn.
+
+    Esto evita ejecutar ``joblib.load`` sobre modelos incompatibles y, por tanto,
+    evita el ``InconsistentVersionWarning`` y el riesgo de resultados no confiables.
+    Después de entrenar con la versión instalada, ``advanced_training.py`` guarda
+    la versión en el metadata del modelo.
+    """
+    ruta_modelo = Path(ruta)
+    metadata_path = ruta_modelo.with_name("metadata_modelo_abandono.json")
+    if not metadata_path.exists():
+        raise RuntimeError(
+            "El modelo supervisado no tiene metadata de compatibilidad. "
+            "No se cargará un modelo serializado sin versión de scikit-learn. "
+            "Vuelva a entrenar el modelo con el entorno actual."
+        )
+
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"El metadata del modelo no es un JSON válido: {metadata_path}"
+        ) from exc
+
+    version_entrenamiento = metadata.get("sklearn_version")
+    if not version_entrenamiento:
+        raise RuntimeError(
+            "El metadata del modelo no contiene 'sklearn_version'. "
+            "Vuelva a entrenar el modelo con el entorno actual."
+        )
+
+    import sklearn
+    version_actual = sklearn.__version__
+    if version_entrenamiento != version_actual:
+        raise RuntimeError(
+            "El modelo supervisado fue entrenado con scikit-learn "
+            f"{version_entrenamiento}, pero el entorno actual usa "
+            f"{version_actual}. El modelo no se cargará para evitar "
+            "InconsistentVersionWarning y posibles resultados inválidos. "
+            "Vuelva a entrenar el modelo con el entorno actual."
+        )
+
+    return joblib.load(ruta_modelo)
+
+
+def _features_modelo_disponibles(modelo) -> list[str]:
+    """Obtiene las variables con las que fue entrenado el modelo guardado."""
+    features = getattr(modelo, "_features_entrenamiento", None)
+    if features:
+        return list(features)
+    # Compatibilidad con modelos antiguos que solo usaban las dos variables académicas.
+    return list(FEATURES_ACADEMICAS)
 
 
 def diagnosticar_estudiantes(
@@ -356,11 +455,12 @@ def diagnosticar_estudiantes(
 ) -> pd.DataFrame:
     """Diagnostica el salón completo.
 
-    Los campos vacíos se consideran información insuficiente. Los datos académicos
-    son indispensables para producir un nivel de riesgo; si falta asistencia o nota,
-    el estudiante queda en INFORMACION_INSUFICIENTE y no se inventa un resultado.
-    Los campos sociales vacíos no se consideran "NO": el riesgo puede calcularse con
-    los criterios disponibles, pero el registro queda marcado como incompleto.
+    Sin modelo supervisado se conserva el diagnóstico heurístico. Con un modelo
+    supervisado nuevo, el modelo utiliza asistencia, notas y los 12 criterios del
+    checklist como predictores y su probabilidad calibrada se convierte en el
+    riesgo final. Si falta alguna variable necesaria para el modelo, se utiliza
+    el diagnóstico heurístico disponible y el registro queda marcado como
+    información insuficiente.
     """
     config.validar()
     df = normalizar_columnas_entrada(df)
@@ -369,38 +469,100 @@ def diagnosticar_estudiantes(
 
     academicos_completos = limpio[FEATURES_ACADEMICAS].notna().all(axis=1)
 
-    riesgo_modelo = pd.Series(np.nan, index=limpio.index, dtype=float)
-    if modelo is not None and academicos_completos.any():
-        riesgo_modelo.loc[academicos_completos] = modelo.predict_proba(
-            limpio.loc[academicos_completos, FEATURES_ACADEMICAS]
-        )[:, 1]
-        metodo = "modelo_supervisado_calibrado" if getattr(modelo, "_modelo_calibrado", False) else "modelo_supervisado"
-    else:
-        riesgo_modelo.loc[academicos_completos] = puntaje_academico_heuristico(limpio.loc[academicos_completos], config)
-        metodo = "reglas_heuristicas_sin_etiqueta_historica"
-
     asistencia = limpio["porcentaje_asistencia"].astype(float)
     notas = limpio["promedio_notas"].astype(float)
-    riesgo_asistencia = ((config.umbral_asistencia - asistencia) / (config.umbral_asistencia - config.asistencia_critica)).clip(0, 1)
-    riesgo_notas = ((config.nota_aprobacion - notas) / (config.nota_aprobacion - config.nota_critica)).clip(0, 1)
+    riesgo_asistencia = (
+        (config.umbral_asistencia - asistencia)
+        / (config.umbral_asistencia - config.asistencia_critica)
+    ).clip(0, 1)
+    riesgo_notas = (
+        (config.nota_aprobacion - notas)
+        / (config.nota_aprobacion - config.nota_critica)
+    ).clip(0, 1)
+
+    # Diagnóstico heurístico base, conservado para comparación y fallback.
+    riesgo_heuristico = (
+        PESOS_DIAGNOSTICO["porcentaje_asistencia"] * riesgo_asistencia.fillna(0)
+        + PESOS_DIAGNOSTICO["promedio_notas"] * riesgo_notas.fillna(0)
+        + puntaje_checklist(salida)
+    ).clip(0, 1)
+    cobertura = cobertura_diagnostico(limpio)
+    score_heuristico_final = (
+        riesgo_heuristico / cobertura.replace(0, np.nan)
+    ).clip(0, 1)
+    score_heuristico_final.loc[~academicos_completos] = np.nan
+
+    probabilidad_supervisada = pd.Series(np.nan, index=limpio.index, dtype=float)
+    prediccion_supervisada = pd.Series(pd.NA, index=limpio.index, dtype="Int64")
+    modelo_aplicado = pd.Series(False, index=limpio.index, dtype=bool)
+    metodo_por_fila = pd.Series(
+        "reglas_heuristicas_sin_modelo_supervisado",
+        index=limpio.index,
+        dtype="object",
+    )
+
+    if modelo is not None:
+        features_modelo = _features_modelo_disponibles(modelo)
+        columnas_disponibles = all(c in limpio.columns for c in features_modelo)
+
+        if columnas_disponibles:
+            entradas_modelo = limpio[features_modelo].copy()
+
+            # Las respuestas SI/NO del salón se convierten internamente a 1/0.
+            checklist_modelo = [c for c in features_modelo if c in CRITERIOS_CHECKLIST]
+            if checklist_modelo:
+                entradas_modelo = normalizar_checklist_para_modelo(
+                    entradas_modelo,
+                    features=checklist_modelo,
+                    requerir_completos=False,
+                )
+
+            completos_modelo = entradas_modelo[features_modelo].notna().all(axis=1)
+
+            if completos_modelo.any():
+                probabilidad_supervisada.loc[completos_modelo] = modelo.predict_proba(
+                    entradas_modelo.loc[completos_modelo, features_modelo]
+                )[:, 1]
+                prediccion_supervisada.loc[completos_modelo] = (
+                    probabilidad_supervisada.loc[completos_modelo] >= 0.50
+                ).astype("int8")
+                modelo_aplicado.loc[completos_modelo] = True
+                metodo_por_fila.loc[completos_modelo] = (
+                    "modelo_supervisado_calibrado"
+                    if getattr(modelo, "_modelo_calibrado", False)
+                    else "modelo_supervisado"
+                )
+
+    # Cuando el modelo supervisado puede evaluar el registro completo, su
+    # probabilidad es el riesgo final. Si faltan datos para el modelo, se conserva
+    # el heurístico y se marca la información insuficiente.
+    score_final = score_heuristico_final.copy()
+    score_final.loc[modelo_aplicado] = probabilidad_supervisada.loc[modelo_aplicado]
+    score_final.loc[~academicos_completos] = np.nan
+
+    salida["riesgo_academico"] = np.where(
+        modelo_aplicado,
+        probabilidad_supervisada,
+        score_heuristico_final,
+    )
+    salida["riesgo_academico"] = pd.Series(
+        salida["riesgo_academico"], index=salida.index, dtype=float
+    ).round(4)
+    salida["probabilidad_abandono_supervisada"] = probabilidad_supervisada.round(4)
+    salida["prediccion_abandono_supervisada"] = prediccion_supervisada
+    salida["modelo_supervisado_aplicado"] = modelo_aplicado
+
+    salida["riesgo_asistencia"] = riesgo_asistencia.round(4)
+    salida["riesgo_notas"] = riesgo_notas.round(4)
+    salida["aporte_asistencia"] = (
+        PESOS_DIAGNOSTICO["porcentaje_asistencia"] * riesgo_asistencia
+    ).round(4)
+    salida["aporte_promedio_notas"] = (
+        PESOS_DIAGNOSTICO["promedio_notas"] * riesgo_notas
+    ).round(4)
 
     riesgo_checklist = puntaje_checklist(salida)
     peso_social = peso_checklist_disponible(salida)
-    cobertura = cobertura_diagnostico(limpio)
-
-    score_ponderado = (
-        PESOS_DIAGNOSTICO["porcentaje_asistencia"] * riesgo_asistencia.fillna(0)
-        + PESOS_DIAGNOSTICO["promedio_notas"] * riesgo_notas.fillna(0)
-        + riesgo_checklist
-    ).clip(0, 1)
-    score_final = (score_ponderado / cobertura.replace(0, np.nan)).clip(0, 1)
-    score_final.loc[~academicos_completos] = np.nan
-
-    salida["riesgo_academico"] = riesgo_modelo.round(4)
-    salida["riesgo_asistencia"] = riesgo_asistencia.round(4)
-    salida["riesgo_notas"] = riesgo_notas.round(4)
-    salida["aporte_asistencia"] = (PESOS_DIAGNOSTICO["porcentaje_asistencia"] * riesgo_asistencia).round(4)
-    salida["aporte_promedio_notas"] = (PESOS_DIAGNOSTICO["promedio_notas"] * riesgo_notas).round(4)
     for criterio in CRITERIOS_CHECKLIST:
         if criterio in salida.columns:
             salida[f"aporte_{criterio}"] = (
@@ -417,18 +579,29 @@ def diagnosticar_estudiantes(
     salida["estado_checklist"] = estado_checklist(salida)
     salida["campos_sin_informacion"] = campos_sin_informacion(limpio)
     salida["estado_informacion"] = estado_informacion(limpio)
-    salida["factores_academicos_detectados"] = salida.apply(lambda fila: factores_academicos_detectados(fila, config), axis=1)
-    salida["score_riesgo_ponderado"] = score_ponderado.round(4)
+    salida["factores_academicos_detectados"] = salida.apply(
+        lambda fila: factores_academicos_detectados(fila, config), axis=1
+    )
+    salida["score_riesgo_ponderado"] = riesgo_heuristico.round(4)
+    salida["score_riesgo_heuristico"] = score_heuristico_final.round(4)
     salida["score_riesgo_final"] = score_final.round(4)
     salida["porcentaje_riesgo_final"] = (score_final * 100).round(2)
     salida["nivel_riesgo"] = score_final.map(lambda x: clasificar_riesgo(x, config))
     salida["factores_checklist_detectados"] = salida.apply(factores_detectados, axis=1)
-    salida["metodo_diagnostico"] = metodo
+    salida["metodo_diagnostico"] = metodo_por_fila
     salida["requiere_revision"] = salida["nivel_riesgo"].isin(["MEDIO", "ALTO"])
-    salida["requiere_completar_informacion"] = salida["estado_informacion"].eq("INFORMACION_INSUFICIENTE")
-    salida["prioridad_seguimiento"] = salida["nivel_riesgo"].map({"ALTO": "ALTA", "MEDIO": "MEDIA", "BAJO": "BAJA", "INFORMACION_INSUFICIENTE": "PENDIENTE DE DATOS"})
+    salida["requiere_completar_informacion"] = salida["estado_informacion"].eq(
+        "INFORMACION_INSUFICIENTE"
+    )
+    salida["prioridad_seguimiento"] = salida["nivel_riesgo"].map(
+        {
+            "ALTO": "ALTA",
+            "MEDIO": "MEDIA",
+            "BAJO": "BAJA",
+            "INFORMACION_INSUFICIENTE": "PENDIENTE DE DATOS",
+        }
+    )
     return salida
-
 
 def diagnosticar_estudiante(df: pd.DataFrame | dict, modelo: Pipeline | None = None, config: ConfiguracionRiesgo = CONFIG_DEFAULT) -> pd.DataFrame:
     if isinstance(df, dict):

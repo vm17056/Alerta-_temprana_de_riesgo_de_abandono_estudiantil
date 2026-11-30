@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 
 import pandas as pd
+import sklearn
 
 from src.advanced_training import train_models
 
@@ -31,6 +32,7 @@ def main() -> None:
     )
 
     print("Entrenamiento supervisado avanzado completado.")
+    print(f"scikit-learn utilizado: {sklearn.__version__}")
     print()
     print("Validación cruzada:")
     print(metricas_cv.to_string(index=False))
